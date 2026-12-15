@@ -1,15 +1,17 @@
 name: Follow Aura releases
 
-# Once a day: read Aura's signed update manifest, and when it names a newer version than sources.json,
+# Every hour: read Aura's signed update manifest, and when it names a newer version than sources.json,
 # open a pull request that points the flake at it. The manifest's signature is checked with
 # aura-update.pub (the public key Aura itself is built with) and the .deb's SHA-256 with the manifest, so
-# nothing from the site is trusted on its own. The maintainer builds and runs the pull request
-# (`nix build .#aura`) before merging.
+# nothing from the site is trusted on its own. A second job builds the new branch (`nix build .#aura`) and
+# a third marks the pull request's commit with the result (a pull request opened with the workflow's own
+# token does not start other workflows, which is why it all lives here). The maintainer then runs it and
+# merges with `scripts/merge-update.sh <version>`, which checks everything again.
 #
 # Needs "Allow GitHub Actions to create and approve pull requests" in the repository's Actions settings.
 on:
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -22,6 +24,9 @@ jobs:
   follow:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      branch: ${{ steps.pr.outputs.branch }}
+      sha: ${{ steps.pr.outputs.sha }}
     permissions:
       contents: write
       pull-requests: write
@@ -83,6 +88,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Open the pull request
+        id: pr
         if: steps.manifest.outputs.newer == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,7 +113,52 @@ jobs:
           git switch -c "$branch"
           git commit -am "chore: Aura $VERSION"
           git push origin "$branch"
+          {
+            echo "branch=$branch"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
           gh pr create --base main --head "$branch" --title "Aura $VERSION" --body \
             "The signed update manifest on ordreth.com names Aura $VERSION. Its signature verified with aura-update.pub and the .deb matches its SHA-256 ($SHA256).
 
-          Before merging: \`nix build .#aura && ./result/bin/aura-player\` (rows N9 to N12 of Aura's QA list). Merge from a computer, not with the button: \`git switch main && git merge --ff-only origin/$branch && git push origin main\`."
+          The build of this branch is reported on its commit. Before merging, run it (rows N9 to N12 of Aura's QA list). Merge from a computer, not with the button: \`scripts/merge-update.sh $VERSION\` (it checks the change again, builds, and fast-forwards main), then \`git push origin main\`."
+
+  # The new branch builds, as a read-only job: it runs the flake's code, never writes anything.
+  build:
+    name: nix build
+    needs: follow
+    if: needs.follow.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.follow.outputs.sha }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - run: nix build .#aura --print-build-logs
+
+  # Marks the pull request's commit. Runs no code of the repository: it only posts a status.
+  status:
+    name: Report the build
+    needs: [follow, build]
+    if: always() && needs.follow.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.follow.outputs.sha }}
+          RESULT: ${{ needs.build.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          state=failure
+          [ "$RESULT" = success ] && state=success
+          gh api "repos/$GH_REPO/statuses/$SHA" -f state="$state" -f context="nix build .#aura" \
+            -f description="nix build .#aura: $RESULT" -f target_url="$RUN"

@@ -111,21 +111,22 @@ modules do not manage them.
 
 ## Updating to a new Aura release
 
-For the maintainers. Every day, `.github/workflows/update.yml` reads Aura's update manifest
+For the maintainers. Every hour, `.github/workflows/update.yml` reads Aura's update manifest
 (`ordreth.com/apps/aura/updates/latest.json`), checks its minisign signature against `aura-update.pub` (the
 same public key Aura is built with), downloads the `.deb` it names and checks its SHA-256, runs `update.sh`
-and opens a pull request. Check it out and run it:
+and opens a pull request. The workflow then builds the branch (`nix build .#aura`) and reports the result on
+the pull request's commit.
+
+Merge it from your computer, not with the button on GitHub, which writes a merge commit in the name of the
+account that pressed it. This script checks the branch against the signed manifest again (one commit, by the
+bot or Ordreth, changing only `sources.json`, with exactly the version and SHA-256 the manifest gives, using
+`main`'s copy of the public key), builds it, and leaves `./result/bin/aura-player` to run (rows N9 to N12 of
+Aura's QA list). Then it asks you to type the version and fast-forwards `main`. GitHub marks the pull request
+as merged by itself after the push:
 
 ```sh
-git fetch origin && git switch update/aura-<version>
-nix build .#aura && ./result/bin/aura-player
-```
-
-Then merge it from your computer, not with the button on GitHub, which writes a merge commit in the name of
-the account that pressed it. GitHub marks the pull request as merged by itself:
-
-```sh
-git switch main && git merge --ff-only origin/update/aura-<version> && git push origin main
+scripts/merge-update.sh <version>
+git push origin main
 ```
 
 By hand:
